@@ -46,115 +46,129 @@ class AniWorldSite(Site):
     # Search
     # ---------------------------------------------------------------
     def search(self, query):
-        r = self.session().post(
-            f"{ANIME_BASE}/ajax/search",
-            data={"keyword": query},
+        r = self.session().get(
+            f"{ANIME_BASE}/suche",
+            params={"term": query, "type": "shows"},
             headers={
-                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "text/html,application/xhtml+xml",
                 "Referer": f"{ANIME_BASE}/",
             },
             timeout=15,
         )
         r.raise_for_status()
-        if not r.text.strip():
-            return []
-        try:
-            data = r.json()
-        except ValueError:
-            return []
-        if isinstance(data, dict):
-            data = [data]
+
+        soup = BeautifulSoup(r.text, "html.parser")
 
         results = []
-        for item in data:
-            if not isinstance(item, dict):
+        # One result == one .card.cover-card. The <a> wraps only the cover image;
+        # the canonical title lives on the sibling <h6 class="show-title" title="…">.
+        for card in soup.select("div.card.cover-card"):
+            a = card.select_one("a.show-cover[href]")
+            title_el = card.select_one("h6.show-title")
+            if not a or not title_el:
                 continue
-            link = item.get("link", "")
-            if not re.match(r"^/anime/stream/[^/]+/?$", link):
+
+            href = a["href"]
+            title = title_el.get("title") or title_el.get_text(strip=True)
+            if not href or not title:
                 continue
-            results.append(SearchResult(
-                title=_clean(item.get("title", "")),
-                url=ANIME_BASE + link,
-                description=_clean(item.get("description", "")),
-                source=self.name,
-            ))
+
+            url = ANIME_BASE + href if href.startswith("/") else href
+
+            results.append(
+                SearchResult(
+                    title=title,
+                    url=url,
+                    description="",        # search page carries no short description
+                    source="AniWorld",
+                )
+            )
+
         return results
 
     # ---------------------------------------------------------------
     # Episode list
     # ---------------------------------------------------------------
     def build_episode_list(self, series_url):
-        episodes = []
-        for typ, url, label in self._season_links(series_url):
+
+        def fetch(url):
+            r = self.session().get(
+                url,
+                headers={
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Referer": f"{ANIME_BASE}/",
+                },
+                timeout=15,
+            )
+            r.raise_for_status()
+            return BeautifulSoup(r.text, "html.parser")
+
+        soup = fetch(series_url)
+
+        # 1. Collect every season page from the season nav.
+        #    For a single-season series this yields exactly one entry; for a
+        #    multi-season one it yields all of them.
+        season_pages = []
+        for a in soup.select("#season-nav a[data-season-pill]"):
+            href = a.get("href")
+            if not href:
+                continue
+            url = href if href.startswith("http") else ANIME_BASE + href
+            label = a.get_text(strip=True)
             m = re.search(r"(\d+)", label or "")
             season_num = int(m.group(1)) if m else None
-            for entry in self._episodes_for(url):
-                is_movie = (typ == "movie")
+            season_pages.append((url, season_num))
+
+        # Fallback: if there's no season nav (rare — e.g. movies-only entries),
+        # just use the already-fetched page.
+        if not season_pages:
+            season_pages.append((None, None))
+
+        episodes = []
+        for season_url, season_num in season_pages:
+            # Reuse the initial fetch when the season page is the one we already have.
+            page_soup = soup if season_url is None else fetch(season_url)
+
+            # 2. Walk the episode table.
+            for row in page_soup.select("tr.episode-row"):
+                # 2a. URL — only source is the row's onclick handler.
+                onclick = row.get("onclick", "")
+                m = re.search(r"window\.location\s*=\s*['\"]([^'\"]+)['\"]", onclick)
+                if not m:
+                    continue
+                url = m.group(1)
+                if url.startswith("/"):
+                    url = ANIME_BASE + url
+
+                # 2b. Episode number.
+                num_cell = row.select_one("th.episode-number-cell")
+                episode_num = None
+                if num_cell:
+                    try:
+                        episode_num = int(num_cell.get_text(strip=True))
+                    except (ValueError, TypeError):
+                        pass
+
+                # 2c. Title — prefer the German one, fall back to English.
+                title_el = (
+                    row.select_one(".episode-title-ger")
+                    or row.select_one(".episode-title-eng")
+                )
+                title = ""
+                if title_el:
+                    title = title_el.get("title") or title_el.get_text(strip=True)
+                if not title and episode_num is not None:
+                    title = f"Episode {episode_num}"
+
                 episodes.append(Episode(
-                    url=entry["url"],
-                    type="movie" if is_movie else "episode",
-                    season=None if is_movie else season_num,
-                    episode=entry["episode"],
-                    title=entry["title"],
+                    url=url,
+                    type="episode",
+                    season=season_num,
+                    episode=episode_num,
+                    title=title,
                 ))
+
         return episodes
-
-    def _season_links(self, series_url):
-        r = self.session().get(series_url, timeout=15)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-
-        nav = soup.find("div", class_="hosterSiteDirectNav")
-        ul = nav.find("ul") if nav else None
-        if not ul:
-            return [("season", series_url, "Staffel 1")]
-
-        links = []
-        for a in ul.find_all("a", href=True):
-            href = a["href"]
-            label = a.get_text(strip=True)
-            if "staffel-" in href:
-                links.append(("season", ANIME_BASE + href, label))
-            elif "/filme" in href:
-                links.append(("movie", ANIME_BASE + href, label))
-        return links or [("season", series_url, "Staffel 1")]
-
-    def _episodes_for(self, page_url):
-        r = self.session().get(page_url, timeout=15)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
-
-        table = soup.find("table", class_="seasonEpisodesList")
-        tbody = table.find("tbody") if table else None
-        if not tbody:
-            return []
-
-        entries = []
-        for tr in tbody.find_all("tr"):
-            td_first = tr.find("td")
-            if not td_first:
-                continue
-            a = td_first.find("a", href=True)
-            if not a:
-                continue
-
-            url = ANIME_BASE + a["href"]
-            num_text = (a.get_text(strip=True)
-                        .replace("Folge", "").replace("Film", "").strip())
-            try:
-                num = int(num_text)
-            except ValueError:
-                num = None
-
-            title = None
-            tds = tr.find_all("td")
-            if len(tds) > 1:
-                title_a = tds[1].find("a")
-                if title_a:
-                    title = title_a.get_text(strip=True)
-
-            entries.append({"url": url, "episode": num, "title": title})
-        return entries
 
     # ---------------------------------------------------------------
     # Hoster redirect
@@ -164,37 +178,53 @@ class AniWorldSite(Site):
         r.raise_for_status()
         soup = BeautifulSoup(r.text, "html.parser")
 
-        key_for = {v: k for k, v in LANG_KEY_MAP.items()}
+        hoster_lc = hoster_name.lower().strip()
 
-        # German Dub falls back to German Sub if not available
+        # German Dub falls back to German Sub if the same hoster has no dub.
         chain = ["GER-DUB", "GER-SUB"] if language == "GER-DUB" else [language]
 
-        redirect_path = None
+        # Canonical language -> {ids, label keywords}.
+        # Verified against current aniworld.to episode pages:
+        #   id=1 "Deutsch · Synchron"    -> GER-DUB
+        #   id=2 "Englisch · Untertitel" -> ENG-SUB
+        #   id=3 "Deutsch · Untertitel"  -> GER-SUB
+        language_hints = {
+            "GER-DUB": {"ids": {"1"}, "labels": ("synchron",)},
+            "GER-SUB": {"ids": {"3"}, "labels": ("deutsch", "untertitel")},
+            "ENG-SUB": {"ids": {"2"}, "labels": ("englisch", "english")},
+        }
+
+        buttons = soup.select("button.hb-host-item[data-play-url]")
+
         for lang in chain:
-            key = key_for.get(lang)
-            if not key:
+            hints = language_hints.get(lang)
+            if not hints:
                 continue
-            for li in soup.find_all("li", attrs={"data-lang-key": key}):
-                icon = li.find("i", class_=hoster_name)
-                if not icon:
+
+            for btn in buttons:
+                provider = (btn.get("data-provider-name") or "").lower()
+                if hoster_lc not in provider:
                     continue
-                path = li.get("data-link-target")
-                if not path:
-                    a = li.find("a", href=True)
-                    path = a["href"] if a else None
-                if path:
-                    redirect_path = path
-                    break
-            if redirect_path:
-                break
 
-        if not redirect_path:
-            return None
+                lang_id = btn.get("data-language-id") or ""
+                label = (btn.get("data-language-label") or "").lower()
 
-        if redirect_path.startswith("/"):
-            redirect_url = "https://" + urlparse(episode_url).netloc + redirect_path
-        else:
-            redirect_url = redirect_path
+                # Match by numeric id first (fast, exact), fall back to label text
+                # if the site ever renumbers ids or translates labels.
+                if lang_id in hints["ids"]:
+                    match = True
+                elif "english" in hints["labels"]:
+                    match = any(w in label for w in hints["labels"])
+                else:
+                    match = all(w in label for w in hints["labels"])
 
-        r2 = self.session().get(redirect_url, allow_redirects=True, timeout=30)
-        return r2.url
+                if not match:
+                    continue
+
+                path = btn["data-play-url"]
+                play_url = ANIME_BASE + path if path.startswith("/") else path
+
+                r2 = self.session().get(play_url, allow_redirects=True, timeout=30)
+                return r2.url
+
+        return None
