@@ -169,45 +169,36 @@ def _pick_items(items):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="streamforge")
-    # ... your existing arguments ...
-    parser.add_argument(
-        "--update", action="store_true",
-        help="Apply the latest update and exit",
-    )
-    parser.add_argument(
-        "--force-update", action="store_true",
-        help="Apply the latest update regardless of recorded version",
-    )
-    parser.add_argument(
-        "--record-baseline", action="store_true",
-        help="Record current install as baseline (called by setup.bat)",
-    )
-    parser.add_argument(
-        "--no-update-check", action="store_true",
-        help="Skip the startup update prompt",
-    )
+    import argparse
+    import sys
+    from . import updater
+
+    parser = argparse.ArgumentParser(prog="streamforge", add_help=False)
+    parser.add_argument("--update", action="store_true")
+    parser.add_argument("--force-update", action="store_true")
+    parser.add_argument("--record-baseline", action="store_true")
+    parser.add_argument("--no-update-check", action="store_true")
     args = parser.parse_args(argv)
 
-    # --- setup.bat hooks ------------------------------------------------
+    # setup.bat hook — record baseline and exit
     if args.record_baseline:
         return updater.record_baseline()
 
+    # explicit update flag — apply and exit
     if args.update or args.force_update:
         return updater.apply_update_flow(force=args.force_update)
-
-    # --- run.bat path: block on update ----------------------------------
-    if not args.no_update_check:
-        action = updater.prompt_update_if_available()
-        if action == "updated":
-            return 0                           # user must relaunch
-
-    # --- your existing interactive flow ---------------------------------
-    return _run_interactive(args)
 
     console.clear()
     show_banner()
     boot_sequence()
+
+    # blocking update prompt — appears after the banner, before the menu
+    if not args.no_update_check:
+        try:
+            if updater.prompt_update_if_available() == "updated":
+                return 0
+        except Exception:
+            pass  # offline / rate-limited — continue silently
 
     while True:
         try:
