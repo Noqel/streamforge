@@ -172,6 +172,7 @@ def main(argv=None):
     import argparse
     import sys
     from . import updater
+    from .sites import find_site
 
     parser = argparse.ArgumentParser(prog="streamforge", add_help=False)
     parser.add_argument("--update", action="store_true")
@@ -192,7 +193,7 @@ def main(argv=None):
     show_banner()
     boot_sequence()
 
-    # blocking update prompt — appears after the banner, before the menu
+    # blocking update prompt — appears after banner, before menu
     if not args.no_update_check:
         try:
             if updater.prompt_update_if_available() == "updated":
@@ -232,22 +233,13 @@ def main(argv=None):
             ok(f"found [bold]{len(items)}[/] items")
             _display_episodes(items)
 
-            action = _pick_action()
-
             if len(items) == 1:
                 selected = items
                 info("single item — auto-selected.")
             else:
                 selected = _pick_items(items)
 
-            if not selected:
-                pause()
-                continue
-
-            if action == "play":
-                play_sequential(selected, language, series_url)
-            else:
-                run_downloads(selected, series_url, language)
+            run_downloads(selected, series_url, language)
 
         except KeyboardInterrupt:
             console.print()
