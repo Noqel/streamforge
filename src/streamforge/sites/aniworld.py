@@ -90,6 +90,9 @@ class AniWorldSite(Site):
     # Episode list
     # ---------------------------------------------------------------
     def build_episode_list(self, series_url):
+        if not getattr(self, "_session_warmed", False):
+            self.session().get(f"{ANIME_BASE}/", timeout=15)
+            self._session_warmed = True
 
         def fetch(url):
             r = self.session().get(
@@ -105,33 +108,43 @@ class AniWorldSite(Site):
 
         soup = fetch(series_url)
 
-        # 1. Collect every season page from the season nav.
-        #    For a single-season series this yields exactly one entry; for a
-        #    multi-season one it yields all of them.
+        # Collect season + movie pills. Each entry: (url, season_num, is_movie).
         season_pages = []
         for a in soup.select("#season-nav a[data-season-pill]"):
             href = a.get("href")
             if not href:
                 continue
             url = href if href.startswith("http") else ANIME_BASE + href
-            label = a.get_text(strip=True)
-            m = re.search(r"(\d+)", label or "")
-            season_num = int(m.group(1)) if m else None
-            season_pages.append((url, season_num))
+            label = a.get_text(strip=True) or ""
 
-        # Fallback: if there's no season nav (rare — e.g. movies-only entries),
-        # just use the already-fetched page.
+            url_lower = url.lower()
+            label_lower = label.lower()
+
+            # AniWorld puts movies at /anime/<slug>/filme with a pill labelled
+            # "Filme" (no digit). Detect both ways so a future URL change still
+            # works via the label heuristic.
+            is_movie = (
+                "/filme" in url_lower
+                or "/movie" in url_lower
+                or (not re.search(r"\d", label)
+                    and ("film" in label_lower or "movie" in label_lower))
+            )
+
+            if is_movie:
+                season_pages.append((url, None, True))
+            else:
+                m = re.search(r"(\d+)", label)
+                season_num = int(m.group(1)) if m else None
+                season_pages.append((url, season_num, False))
+
         if not season_pages:
-            season_pages.append((None, None))
+            season_pages.append((None, None, False))
 
         episodes = []
-        for season_url, season_num in season_pages:
-            # Reuse the initial fetch when the season page is the one we already have.
+        for season_url, season_num, is_movie in season_pages:
             page_soup = soup if season_url is None else fetch(season_url)
 
-            # 2. Walk the episode table.
             for row in page_soup.select("tr.episode-row"):
-                # 2a. URL — only source is the row's onclick handler.
                 onclick = row.get("onclick", "")
                 m = re.search(r"window\.location\s*=\s*['\"]([^'\"]+)['\"]", onclick)
                 if not m:
@@ -140,7 +153,6 @@ class AniWorldSite(Site):
                 if url.startswith("/"):
                     url = ANIME_BASE + url
 
-                # 2b. Episode number.
                 num_cell = row.select_one("th.episode-number-cell")
                 episode_num = None
                 if num_cell:
@@ -149,7 +161,6 @@ class AniWorldSite(Site):
                     except (ValueError, TypeError):
                         pass
 
-                # 2c. Title — prefer the German one, fall back to English.
                 title_el = (
                     row.select_one(".episode-title-ger")
                     or row.select_one(".episode-title-eng")
@@ -157,13 +168,16 @@ class AniWorldSite(Site):
                 title = ""
                 if title_el:
                     title = title_el.get("title") or title_el.get_text(strip=True)
-                if not title and episode_num is not None:
-                    title = f"Episode {episode_num}"
+                if not title:
+                    if is_movie and episode_num is not None:
+                        title = f"Movie {episode_num}"
+                    elif episode_num is not None:
+                        title = f"Episode {episode_num}"
 
                 episodes.append(Episode(
                     url=url,
-                    type="episode",
-                    season=season_num,
+                    type="movie" if is_movie else "episode",
+                    season=None if is_movie else season_num,
                     episode=episode_num,
                     title=title,
                 ))
