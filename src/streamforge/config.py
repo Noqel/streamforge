@@ -1,7 +1,7 @@
 # src/streamforge/config.py
 from pathlib import Path
 
-VERSION = "3.0.0"
+VERSION = "2.1.0"
 
 ANIME_BASE        = "https://aniworld.to"
 SERIENSTREAM_BASE = "https://serienstream.to"
