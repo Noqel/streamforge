@@ -91,9 +91,7 @@ echo Recording baseline version...
 venv\Scripts\python.exe -m streamforge --record-baseline
 
 echo.
-echo ===================================
-echo   Setup complete.
-echo   Start with: run.bat
-echo ===================================
-pause
-endlocal
+echo Setup complete. Starting Streamforge...
+echo.
+
+call run.bat
