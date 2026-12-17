@@ -1,354 +1,234 @@
 # src/streamforge/hosters/_byse_impl.py
-import json
-import re
-import time
-import base64
+"""Byse/Filemoon resolver."""
+import json, re, time, base64
+from binascii import hexlify
 from hashlib import sha256
-from random import random, uniform
-from urllib.parse import urljoin, urlparse
+from os import urandom
+from random import uniform
+from urllib.parse import urljoin
+
 import requests
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from ecdsa import SigningKey, NIST256p
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.backends import default_backend
-from ecdsa import SigningKey, NIST256p
 
-# --- PoW: import from the streamforge package, not the old flat layout ---
-from ..pow import gr, er, wr
+from ..pow import er
 
 
 class ResolverError(Exception):
     pass
 
 
-# ... Rest der Datei unverändert ...
+# ─── constants ──────────────────────────────────────────────────────────────
+
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0"
+
+PATTERN = (
+    r'(?://|\.)((?:filemoon|cinegrab|moonmov|kerapoxy|furher|1azayf9w|81u6xl9d|f16px|sb1254w9megshle|'
+    r'smdfs40r|bf0skv|z1ekv717|l1afav|222i8x|8mhlloqo|96ar|xcoic|f51rm|c1z39|boosteradx|vepoin|'
+    r'streamlyplayero?|bxpway|'
+    r'(?:embedplay)?byse(?:sayeveum|tayico|zejataos|koze|sukior|jikuar|fujedu|dikamoum|buho|wihe|lapuix)?)'
+    r'\.(?:sx|top?|s?k?in|link|nl|wf|com|eu|art|pro|cc|xyz|org|fun|net|lol|online))'
+    r'/(?:(?:e|d|download)/)?([0-9a-zA-Z]+)'
+)
+
+# All filemoon-family domains now serve the API from bxpway.org.
+_FILEMOON_FAMILY = {
+    'filemoon.to', 'filemoon.sx', 'filemoon.in', 'filemoon.link',
+    'filemoon.wf', 'filemoon.eu', 'filemoon.art', 'filemoon.nl',
+    'cinegrab.com', 'moonmov.pro',
+}
+_BYSE_REDIRECT = {'boosteradx.online', 'byse.sx', 'streamlyplayer.online'}
+
+API_HEADERS = {
+    'User-Agent': UA,
+    'Accept': '*/*',
+    'Accept-Encoding': 'gzip, deflate, br, zstd',
+    'Accept-Language': 'de,en-US;q=0.9,en;q=0.8',
+    'Connection': 'keep-alive',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'cross-site',
+}
 
 
-# ----- Helper functions (unchanged) -----
-def b64urldecode(data, binary=False):
+# ─── base64 helpers ─────────────────────────────────────────────────────────
+
+def _b64d(data, binary=False):
     if isinstance(data, str):
-        data = data.encode('utf-8')
-    padding = 4 - (len(data) % 4)
-    if padding != 4:
-        data += b'=' * padding
-    data = base64.urlsafe_b64decode(data)
-    if not binary:
-        data = data.decode('utf-8')
-    return data
+        data = data.encode()
+    data += b'=' * (-len(data) % 4)
+    out = base64.urlsafe_b64decode(data)
+    return out if binary else out.decode()
 
 
-def b64urlencode(data, strip=False):
+def _b64e(data, strip=True):
     if isinstance(data, str):
-        data = data.encode('utf-8')
-    result = base64.urlsafe_b64encode(data).decode('utf-8')
-    if strip:
-        result = result.rstrip('=')
-    return result
+        data = data.encode()
+    out = base64.urlsafe_b64encode(data).decode()
+    return out.rstrip('=') if strip else out
 
 
-def pick_source(sources):
+def _append_headers(headers):
+    """Convert dict to yt-dlp's `|k=v&k=v` URL suffix."""
+    return '|' + '&'.join(f'{k}={requests.utils.quote(str(v))}'
+                          for k, v in headers.items())
+
+
+# ─── challenge payloads ─────────────────────────────────────────────────────
+
+def _fingerprint(n=16, lo=0.83, hi=0.94):
+    """Fake browser fingerprint for the non-captcha playback path."""
+    ctime = int(time.time())
+    data = {
+        'viewer_id': hexlify(urandom(n)).decode(),
+        'device_id': hexlify(urandom(n)).decode(),
+        'confidence': round(uniform(lo, hi), 2),
+        'iat': ctime,
+        'exp': ctime + 600,
+    }
+    blob = _b64e(json.dumps(data))
+    sig  = _b64e(sha256(blob.encode()).digest())
+    data['token'] = f'{blob}.{sig}'
+    data.pop('iat'); data.pop('exp')
+    return {'fingerprint': data}
+
+
+def _attest(challenge):
+    """ECDSA-signed challenge response for the captcha path."""
+    sk = SigningKey.generate(curve=NIST256p, hashfunc=sha256)
+    vk = sk.verifying_key.to_string()
+    sig = sk.sign(challenge['nonce'].encode(), hashfunc=sha256)
+    return {
+        'viewer_id': '', 'device_id': '',
+        'challenge_id': challenge['challenge_id'],
+        'nonce': challenge['nonce'],
+        'signature': _b64e(sig),
+        'public_key': {
+            'crv': 'P-256', 'ext': True, 'key_ops': ['verify'], 'kty': 'EC',
+            'x': _b64e(vk[:32]), 'y': _b64e(vk[32:]),
+        },
+        'client': {
+            'user_agent': UA,
+            'platform': 'Android',
+            'platform_version': '10.0.0',
+            'model': 'TX6s',
+        },
+        'storage': {},
+        'attributes': {'entropy': 'high'},
+    }
+
+
+# ─── encrypted playback payload ─────────────────────────────────────────────
+
+def _reconstruct_key(parts, version):
+    if version:
+        v = int(version)
+        parts = [parts[v - 1], parts[len(parts) - v]]
+    return b''.join(_b64d(p, binary=True) for p in parts)
+
+
+def _decrypt_playback(playback):
+    key  = _reconstruct_key(playback['key_parts'], playback.get('version'))
+    iv   = _b64d(playback['iv'], binary=True)
+    blob = _b64d(playback['payload'], binary=True)  # ciphertext || 16-byte tag
+    pt   = AESGCM(key).decrypt(iv, blob, None)
+    return json.loads(pt.decode('latin-1'))
+
+
+# ─── source selection ───────────────────────────────────────────────────────
+
+def _best_source(sources):
+    """Return the highest-resolution URL from [{label,url}, ...]."""
     if not sources:
         return None
-    def get_quality(item):
-        label = item[0] if item[0] else ''
-        nums = re.findall(r'(\d+)p?', label)
+    def q(s):
+        nums = re.findall(r'(\d+)', s.get('label') or '')
         return int(nums[0]) if nums else 0
-    return sorted(sources, key=get_quality, reverse=True)[0][1]
+    return max(sources, key=q)['url']
 
 
-def sort_sources_list(sources):
-    return sources
+# ─── main entry ─────────────────────────────────────────────────────────────
 
-
-def get_redirect_url(url, headers=None):
-    try:
-        resp = requests.get(url, headers=headers, timeout=30, allow_redirects=True)
-        return resp.url
-    except:
-        return url
-
-
-def append_headers(headers):
-    if not headers:
-        return ''
-    return '|' + '&'.join([f'{k}={requests.utils.quote(str(v))}' for k, v in headers.items()])
-
-
-# ----- AES-GCM wrapper -----
-class AESGCM:
-    def __init__(self, key):
-        if len(key) not in (16, 24, 32):
-            raise ValueError("Key must be 16, 24, or 32 bytes")
-        self.key = key
-        self.backend = default_backend()
-
-    def decrypt(self, iv, ciphertext, tag=None, aad=b''):
-        if tag is None:
-            tag = b''
-        cipher = Cipher(algorithms.AES(self.key), modes.GCM(iv, tag), backend=self.backend)
-        decryptor = cipher.decryptor()
-        decryptor.authenticate_additional_data(aad)
-        return decryptor.update(ciphertext) + decryptor.finalize()
-
-
-def python_aesgcm(key):
-    return AESGCM(key)
-
-
-# ----- Main extract function -----
 def extract(byse_link):
-    UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-
-    # ---- Extract host and media_id ----
-    pattern = (
-        r'(?://|\.)((?:filemoon|cinegrab|moonmov|kerapoxy|furher|1azayf9w|81u6xl9d|f16px|sb1254w9megshle|'
-        r'smdfs40r|bf0skv|z1ekv717|l1afav|222i8x|8mhlloqo|96ar|xcoic|f51rm|c1z39|boosteradx|vepoin|streamlyplayero?|'
-        r'(?:embedplay)?byse(?:sayeveum|tayico|zejataos|koze|sukior|jikuar|fujedu|dikamoum|buho|wihe|lapuix)?)'
-        r'\.(?:sx|top?|s?k?in|link|nl|wf|com|eu|art|pro|cc|xyz|org|fun|net|lol|online))'
-        r'/(?:(?:e|d|download)/)?([0-9a-zA-Z]+)'
-    )
-    match = re.search(pattern, byse_link)
-    if not match:
+    m = re.search(PATTERN, byse_link)
+    if not m:
         raise ResolverError('Invalid URL format')
-    host = match.group(1)
-    media_id = match.group(2)
+    host, media_id = m.group(1), m.group(2)
 
-    redirect_domains = ['boosteradx.online', 'byse.sx', 'streamlyplayer.online']
-    if host in redirect_domains:
+    if host in _FILEMOON_FAMILY:
+        host = 'bxpway.org'
+    elif host in _BYSE_REDIRECT:
         host = 'streamlyplayero.online'
 
     web_url = f'https://{host}/e/{media_id}'
     ref = urljoin(web_url, '/')
 
-    headers = {
-        'User-Agent': UA,
-        'Referer': ref,
-        'Origin': ref[:-1]
-    }
+    headers = dict(API_HEADERS, Referer=ref, Origin=ref[:-1])
 
-    # ---- Helper functions ----
-    def ft(e):
-        return b64urldecode(e, binary=True)
-
-    def fh(e):
-        return b64urlencode(sha256(str(e).encode('ascii')).digest(), strip=True)
-
-    def xn(e, v):
-        if v:
-            v = int(v)
-            e = [e[v - 1], e[len(e) - v]]
-        return b''.join([ft(x) for x in e])
-
-    def fp(x, y, z):
-        from binascii import hexlify
-        from os import urandom
-        v_id = hexlify(urandom(x)).decode()
-        d_id = hexlify(urandom(x)).decode()
-        ctime = int(time.time())
-        t_data = {
-            'viewer_id': v_id,
-            'device_id': d_id,
-            'confidence': round(uniform(y, z), 2),
-            'iat': ctime,
-            'exp': ctime + 600
-        }
-        t_bdata = b64urlencode(json.dumps(t_data), strip=True)
-        t_sig = b64urlencode(sha256(t_bdata.encode()).digest(), strip=True)
-        token = f'{t_bdata}.{t_sig}'
-        t_data.update({'token': token})
-        t_data.pop('iat')
-        t_data.pop('exp')
-        return {'fingerprint': t_data}
-
-    # ---- NOTE ----
-    # re_func(), ye(), gr(), wr(), er() are no longer defined here.
-    # They now come from the compiled Cython extension `pow_cython`.
-    #   gr(bytes)                      -> list[int]  (8 x uint32)
-    #   er(prefix: str, diff: int)     -> str        (nonce)
-    #   wr(list[int])                  -> int        (leading-zero bits)
-    # ------------------
-
-    # ---- ADAPTIVE wn() ----
-    def wn(ch):
-        payload = {
-            'challenge_id': ch.get('challenge_id'),
-            'nonce': ch.get('nonce'),
-            'viewer_id': '',
-            'device_id': '',
-        }
-
-        # If signature/public_key are provided, use them
-        if 'signature' in ch and 'public_key' in ch:
-            payload['signature'] = ch['signature']
-            payload['public_key'] = ch['public_key']
-        else:
-            # Generate new signature/public_key
-            sk = SigningKey.generate(curve=NIST256p, hashfunc=sha256)
-            vk = sk.verifying_key.to_string()
-            signature = sk.sign(ch.get('nonce', '').encode(), hashfunc=sha256)
-            payload['signature'] = b64urlencode(signature, strip=True)
-            payload['public_key'] = {
-                'crv': 'P-256',
-                'ext': True,
-                'key_ops': ['verify'],
-                'kty': 'EC',
-                'x': b64urlencode(vk[:32], strip=True),
-                'y': b64urlencode(vk[32:], strip=True)
-            }
-
-        # Minimal client info (some servers require it)
-        payload['client'] = {
-            'user_agent': UA,
-            'platform': 'Android',
-            'platform_version': '10.0.0',
-            'model': 'TX6s'
-        }
-
-        return payload
-
-    # ---- Create session with retries ----
+    retry = Retry(total=2, read=2, connect=2, backoff_factor=0.5,
+                  status_forcelist=(500, 502, 503, 504))
     session = requests.Session()
-    session.cookies.clear()
-    retry = Retry(
-        total=2,
-        read=2,
-        connect=2,
-        backoff_factor=0.5,
-        status_forcelist=[500, 502, 503, 504]
-    )
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount('http://', adapter)
-    session.mount('https://', adapter)
-    session.timeout = (15, 120)
+    session.mount('http://', HTTPAdapter(max_retries=retry))
+    session.mount('https://', HTTPAdapter(max_retries=retry))
     session.headers.update(headers)
 
-    def http_get(url, extra_headers=None):
-        if extra_headers:
-            headers_copy = session.headers.copy()
-            headers_copy.update(extra_headers)
-            resp = session.get(url, headers=headers_copy)
-        else:
-            resp = session.get(url)
-        if resp.status_code != 200:
-            raise Exception(f"HTTP {resp.status_code} on GET {url}")
-        return resp
+    def api(method, path, **kw):
+        r = session.request(method, f'{ref}api/{path}', timeout=(15, 120), **kw)
+        if r.status_code != 200:
+            raise ResolverError(f'HTTP {r.status_code} on {method} {path}')
+        return r.json()
 
-    def http_post(url, extra_headers=None, data=None, json_data=None, timeout=None):
-        if extra_headers:
-            headers_copy = session.headers.copy()
-            headers_copy.update(extra_headers)
-        else:
-            headers_copy = session.headers
-        if json_data is not None:
-            resp = session.post(url, headers=headers_copy, json=json_data, timeout=timeout or session.timeout)
-        else:
-            resp = session.post(url, headers=headers_copy, data=data, timeout=timeout or session.timeout)
-        if resp.status_code != 200:
-            raise Exception(f"HTTP {resp.status_code} on POST {url}")
-        return resp
-
-    # ---- Step 1: Get details ----
+    # 1. details — falls back to /embed/details when first one 404s
     embed = ''
-    details_url = f'{ref}api/videos/{media_id}/details'
     try:
-        resp = http_get(details_url)
-        details = resp.json()
-    except Exception:
+        api('GET', f'videos/{media_id}/details')
+    except ResolverError:
         embed = 'embed/'
-        details_url = f'{ref}api/videos/{media_id}/{embed}details'
         try:
-            resp = http_get(details_url)
-            details = resp.json()
-        except Exception:
-            raise ResolverError('Video Link Not Found (details failed)')
+            api('GET', f'videos/{media_id}/{embed}details')
+        except ResolverError:
+            raise ResolverError('Video Link Not Found')
 
-    # ---- Step 2: IGNORE embed_frame_url ----
+    # 2. settings tells us whether a captcha is required
+    settings = api('GET', f'videos/{media_id}/{embed}settings')
 
-    # ---- Step 3: Get settings ----
-    settings_url = f'{ref}api/videos/{media_id}/{embed}settings'
-    resp = http_get(settings_url)
-    settings = resp.json()
-
-    # ---- Step 4: Handle captcha if required ----
+    # 3. playback — with or without captcha
     if settings.get('captcha_required'):
-        challenge_url = f'{ref}api/videos/access/challenge'
-        resp = http_post(challenge_url, data={})
-        challenge = resp.json()
-
-        attest_url = f'{ref}api/videos/access/attest'
-        time.sleep(1)
-        attest_payload = wn(challenge)
-
-        try:
-            resp = http_post(attest_url, json_data=attest_payload, timeout=(15, 120))
-            attest = resp.json()
-        except Exception as e:
-            raise ResolverError(f'Attest failed: {e}')
-
-        fingerprint = {
-            'token': attest['token'],
-            'viewer_id': attest['viewer_id'],
-            'device_id': attest['device_id'],
-            'confidence': attest['confidence']
-        }
-
-        captcha_url = f'{ref}api/videos/{media_id}/{embed}captcha'
-        resp = http_post(captcha_url, json_data={'fingerprint': fingerprint})
-        captcha = resp.json()
-
-        # ---- Cython-powered PoW solve ----
-        # er() is compiled C; this is the bottleneck of the whole flow.
+        challenge = api('POST', 'videos/access/challenge', data={})
+        time.sleep(1)  # server-side rate gate
+        attest = api('POST', 'videos/access/attest', json=_attest(challenge))
+        fp = {k: attest[k] for k in ('token', 'viewer_id', 'device_id', 'confidence')}
+        captcha = api('POST', f'videos/{media_id}/{embed}captcha',
+                      json={'fingerprint': fp})
         solution = er(captcha['pow_nonce'], captcha['pow_difficulty'])
-
         if solution is None:
             raise ResolverError('Unable to solve captcha (timeout)')
-
-        verify_url = f'{ref}api/videos/{media_id}/{embed}captcha/verify'
-        post_data = {'pow_token': captcha['pow_token'], 'solution': solution, 'fingerprint': fingerprint}
-        resp = http_post(verify_url, json_data=post_data)
-        verify = resp.json()
-        session.headers.update({'X-Captcha-Token': verify.get('token')})
-
-        playback_url = f'{ref}api/videos/{media_id}/{embed}playback'
-        resp = http_post(playback_url, json_data={'fingerprint': fingerprint})
-        data = resp.json()
+        verify = api('POST', f'videos/{media_id}/{embed}captcha/verify',
+                     json={'pow_token': captcha['pow_token'],
+                           'solution': solution, 'fingerprint': fp})
+        session.headers['X-Captcha-Token'] = verify.get('token')
+        data = api('POST', f'videos/{media_id}/{embed}playback',
+                   json={'fingerprint': fp})
     else:
-        playback_url = f'{ref}api/videos/{media_id}/{embed}playback'
-        resp = http_post(playback_url, json_data=fp(16, 0.83, 0.94))
-        data = resp.json()
+        data = api('POST', f'videos/{media_id}/{embed}playback',
+                   json=_fingerprint())
 
-    # ---- Step 5: Extract sources ----
-    sources = data.get('sources')
-    if sources:
-        sources_list = [(x.get('label'), x.get('url')) for x in sources]
-        uri = pick_source(sources_list)
+    # 4. pick the best source, follow CDN redirect to get asn-filled URL
+    uri = _best_source(data.get('sources') or [])
+    if uri:
         if uri.startswith('/'):
             uri = urljoin(ref, uri)
-        final_url = get_redirect_url(uri, headers=session.headers)
-        return final_url + append_headers(session.headers)
+        final_url = requests.get(uri, headers=session.headers, timeout=30).url
+        return final_url + _append_headers(session.headers)
 
-    # ---- Step 6: Encrypted playback ----
-    pd = data.get('playback')
-    if pd:
-        iv = ft(pd.get('iv'))
-        key = xn(pd.get('key_parts'), pd.get('version'))
-        pl = ft(pd.get('payload'))
-        cipher = python_aesgcm(key)
-        if len(pl) > 16:
-            tag = pl[-16:]
-            ciphertext = pl[:-16]
-            try:
-                ct = cipher.decrypt(iv, ciphertext, tag)
-            except:
-                ct = cipher.decrypt(iv, pl)
-        else:
-            ct = cipher.decrypt(iv, pl)
-        ct = json.loads(ct.decode('latin-1'))
-        sources = ct.get('sources')
-        if sources:
-            sources_list = [(x.get('label'), x.get('url')) for x in sources]
-            uri = pick_source(sources_list)
+    # 5. encrypted playback payload
+    if data.get('playback'):
+        decrypted = _decrypt_playback(data['playback'])
+        uri = _best_source(decrypted.get('sources') or [])
+        if uri:
             session.headers.pop('X-Captcha-Token', None)
-            return uri + append_headers(session.headers)
+            return uri + _append_headers(session.headers)
 
     raise ResolverError('No sources found')
