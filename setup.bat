@@ -88,7 +88,7 @@ venv\Scripts\python.exe -m pip uninstall -y cython setuptools-zig ziglang >nul 2
 
 echo.
 echo Recording baseline version...
-python -m streamforge --record-baseline
+venv\Scripts\python.exe -m streamforge --record-baseline
 
 echo.
 echo ===================================
