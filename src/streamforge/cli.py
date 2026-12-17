@@ -17,6 +17,9 @@ from .config import VERSION
 from .sites import ALL_SITES
 from .download import run_downloads
 
+import argparse
+from . import updater
+
 
 def _pick_series():
     console.print("[bold]What do you want to download?[/]")
@@ -165,8 +168,42 @@ def _pick_items(items):
         warn("Invalid choice.")
 
 
-def main():
-    from .sites import find_site
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="streamforge")
+    # ... your existing arguments ...
+    parser.add_argument(
+        "--update", action="store_true",
+        help="Apply the latest update and exit",
+    )
+    parser.add_argument(
+        "--force-update", action="store_true",
+        help="Apply the latest update regardless of recorded version",
+    )
+    parser.add_argument(
+        "--record-baseline", action="store_true",
+        help="Record current install as baseline (called by setup.bat)",
+    )
+    parser.add_argument(
+        "--no-update-check", action="store_true",
+        help="Skip the startup update prompt",
+    )
+    args = parser.parse_args(argv)
+
+    # --- setup.bat hooks ------------------------------------------------
+    if args.record_baseline:
+        return updater.record_baseline()
+
+    if args.update or args.force_update:
+        return updater.apply_update_flow(force=args.force_update)
+
+    # --- run.bat path: block on update ----------------------------------
+    if not args.no_update_check:
+        action = updater.prompt_update_if_available()
+        if action == "updated":
+            return 0                           # user must relaunch
+
+    # --- your existing interactive flow ---------------------------------
+    return _run_interactive(args)
 
     console.clear()
     show_banner()
