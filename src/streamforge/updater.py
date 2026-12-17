@@ -58,15 +58,28 @@ CHECK_INTERVAL = 24 * 3600  # seconds between automatic checks
 # ---------------------------------------------------------------------------
 
 def _install_root() -> Path:
-    """Return the directory that contains the streamforge package."""
+    """Return the project root (the dir containing src/ or streamforge/)."""
     here = Path(__file__).resolve()
-    # Walk up: <root>/src/streamforge/updater.py  OR  <root>/streamforge/updater.py
-    for parent in here.parents:
-        if (parent / "streamforge" / "__init__.py").exists():
-            return parent
-        if (parent / "src" / "streamforge" / "__init__.py").exists():
-            return parent
-    return here.parent.parent  # best guess
+    candidates = []
+
+    # src layout: <root>/src/streamforge/updater.py
+    if here.parent.name == "streamforge" and here.parent.parent.name == "src":
+        candidates.append(here.parent.parent.parent)
+
+    # flat layout: <root>/streamforge/updater.py
+    if here.parent.name == "streamforge":
+        candidates.append(here.parent.parent)
+
+    # Sanity: root must have at least one of these markers
+    for c in candidates:
+        if any((c / marker).exists() for marker in
+               ("setup.bat", "run.bat", "pyproject.toml", ".git")):
+            return c
+
+    raise RuntimeError(
+        f"Cannot determine install root (updater.py at {here}). "
+        f"Expected <root>/src/streamforge/ or <root>/streamforge/."
+    )
 
 
 def _is_git_checkout(root: Path) -> bool:
