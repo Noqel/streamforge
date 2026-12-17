@@ -93,5 +93,7 @@ venv\Scripts\python.exe -m streamforge --record-baseline
 echo.
 echo Setup complete. Starting Streamforge...
 echo.
+
+timeout /t 3 /nobreak > NUL
 cls
 call run.bat
