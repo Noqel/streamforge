@@ -181,11 +181,9 @@ def main(argv=None):
     parser.add_argument("--no-update-check", action="store_true")
     args = parser.parse_args(argv)
 
-    # setup.bat hook — record baseline and exit
     if args.record_baseline:
         return updater.record_baseline()
 
-    # explicit update flag — apply and exit
     if args.update or args.force_update:
         return updater.apply_update_flow(force=args.force_update)
 
@@ -193,13 +191,12 @@ def main(argv=None):
     show_banner()
     boot_sequence()
 
-    # blocking update prompt — appears after banner, before menu
     if not args.no_update_check:
         try:
             if updater.prompt_update_if_available() == "updated":
                 return 0
         except Exception:
-            pass  # offline / rate-limited — continue silently
+            pass
 
     while True:
         try:
@@ -233,13 +230,22 @@ def main(argv=None):
             ok(f"found [bold]{len(items)}[/] items")
             _display_episodes(items)
 
+            action = _pick_action()
+
             if len(items) == 1:
                 selected = items
                 info("single item — auto-selected.")
             else:
                 selected = _pick_items(items)
 
-            run_downloads(selected, series_url, language)
+            if not selected:
+                pause()
+                continue
+
+            if action == "play":
+                play_sequential(selected, language, series_url)
+            else:
+                run_downloads(selected, series_url, language)
 
         except KeyboardInterrupt:
             console.print()
