@@ -87,6 +87,10 @@ echo Removing build-only libraries...
 venv\Scripts\python.exe -m pip uninstall -y cython setuptools-zig ziglang >nul 2>&1
 
 echo.
+echo Recording baseline version...
+python -m streamforge --record-baseline
+
+echo.
 echo ===================================
 echo   Setup complete.
 echo   Start with: run.bat
