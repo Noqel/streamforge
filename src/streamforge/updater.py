@@ -175,7 +175,25 @@ def check_for_update() -> dict | None:
 # ---------------------------------------------------------------------------
 # Apply
 # ---------------------------------------------------------------------------
-
+def restart_process() -> None:
+    """
+    Spawn a fresh streamforge process and terminate the current one.
+    Called after apply_update() succeeds. Does not return on success.
+    """
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "streamforge"],
+            cwd=str(_install_root()),
+            close_fds=True,
+        )
+    except Exception as e:
+        print(f"[update] Could not auto-restart: {e}")
+        print("[update] Please restart Streamforge manually.")
+        return
+    # Child has inherited the console and is now running the new code.
+    # Exit the parent; SystemExit propagates past any `except Exception` blocks.
+    sys.exit(0)
+  
 def apply_update(new_sha: str) -> bool:
     """Download the latest ZIP, extract, copy files, update state."""
     root = _install_root()
@@ -471,10 +489,10 @@ def prompt_update_if_available() -> str:
         if choice in ("", "y", "yes"):
             print("[update] Applying update...")
             if apply_update(result["remote_sha"]):
-                print()
-                print("=" * 64)
-                print("  Update complete. Please restart Streamforge.")
-                print("=" * 64)
+                print("[update] Restarting Streamforge...")
+                restart_process()
+                # Only reached if the restart spawn failed (fallback message
+                # already printed by restart_process). Parent exits cleanly.
                 return "updated"
             print("[update] Update failed. Continuing with current version.")
             return "continue"
